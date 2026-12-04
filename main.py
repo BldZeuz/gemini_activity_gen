@@ -92,17 +92,17 @@ DIFFICULTIES: tuple[Difficulty, ...] = ("easy", "medium", "hard")
 # The speech/recommender layer should use actual learner performance to adapt.
 READING_LENGTH_BANDS: dict[str, dict[int, dict[str, tuple[int, int]]]] = {
     "word_reading": {
-        1: {"easy": (5, 7), "medium": (8, 10), "hard": (11, 14)},
+        1: {"easy": (3, 4), "medium": (5, 7), "hard": (8, 10)},
         2: {"easy": (6, 8), "medium": (9, 12), "hard": (13, 16)},
         3: {"easy": (8, 10), "medium": (11, 14), "hard": (15, 20)},
     },
     "sight_word_reading": {
-        1: {"easy": (5, 7), "medium": (8, 10), "hard": (11, 14)},
+        1: {"easy": (3, 4), "medium": (5, 7), "hard": (8, 10)},
         2: {"easy": (6, 8), "medium": (9, 12), "hard": (13, 16)},
         3: {"easy": (8, 10), "medium": (11, 14), "hard": (15, 20)},
     },
     "phonics_reading": {
-        1: {"easy": (5, 7), "medium": (8, 10), "hard": (11, 14)},
+        1: {"easy": (3, 4), "medium": (5, 7), "hard": (8, 10)},
         2: {"easy": (6, 8), "medium": (9, 12), "hard": (13, 16)},
         3: {"easy": (8, 10), "medium": (11, 14), "hard": (15, 20)},
     },
@@ -132,6 +132,88 @@ READING_LENGTH_BANDS: dict[str, dict[int, dict[str, tuple[int, int]]]] = {
         3: {"easy": (45, 65), "medium": (66, 95), "hard": (96, 135)},
     },
 }
+
+# Types where display_text is a list of separate items. Their limits are strict.
+ITEM_LIST_TYPES = {"word_reading", "sight_word_reading", "phonics_reading"}
+
+# Which words each grade and level may use.
+# Grade 1 is checked in code. Grades 2 and 3 guide the prompt only.
+LEVEL_WORD_RULES: dict[int, dict[str, str]] = {
+    1: {
+        "easy": (
+            "Each variant is EITHER all single letters OR all 3-letter CVC words. "
+            "Never mix letters and words."
+        ),
+        "medium": "Every item is a 3-letter CVC word. No single letters.",
+        "hard": "Every item is a 3-letter CVC word. No single letters.",
+    },
+    2: {
+        "easy": "Use CVC words (cat, sun) and very common sight words.",
+        "medium": "Use CVC, CVCe (cake) and CVVC (rain) words and common sight words.",
+        "hard": (
+            "Use CVC, CVCe, CVVC, CVCC (milk) and CCVC (frog) words "
+            "and Grade 2 sight words."
+        ),
+    },
+    3: {
+        "easy": "Use mostly one-syllable words, including CVCC (milk) and CCVC (frog).",
+        "medium": "Add some two-syllable words with the VCV pattern (tiger, paper).",
+        "hard": "Add some two-syllable words with the VCCV pattern (rabbit, basket).",
+    },
+}
+
+# Consonant, short vowel, consonant. Words ending in h, r, w or y are left out.
+_CVC_RE = re.compile(r"[b-df-hj-np-tv-z][aeiou][bcdfgjklmnpstvxz]")
+
+# Spelled like CVC but not read like CVC. A teacher can add to this list.
+IRREGULAR_CVC_WORDS = {"was", "son", "won", "ton", "put"}
+
+
+def grade1_item_errors(text: str, difficulty: str, label: str) -> list[str]:
+    """Return the Grade 1 word rules that one list of items breaks."""
+    items = [
+        part.strip(".!?;:'\"-").casefold() for part in re.split(r"[\s,]+", text)
+    ]
+    items = [item for item in items if item]
+    errors: list[str] = []
+
+    if len(items) != len(set(items)):
+        errors.append(f"{label} repeats an item.")
+
+    # Easy may be all single letters instead of CVC words, never a mix.
+    if difficulty == "easy" and items and all(
+        len(item) == 1 and item.isalpha() for item in items
+    ):
+        return errors
+
+    wrong = [
+        item
+        for item in items
+        if not _CVC_RE.fullmatch(item) or item in IRREGULAR_CVC_WORDS
+    ]
+    if wrong:
+        errors.append(
+            f"{label} breaks the rule: {LEVEL_WORD_RULES[1][difficulty]} "
+            f"Fix: {', '.join(wrong)}."
+        )
+
+    return errors
+
+
+def word_rule_prompt(grade: int, activity_type: str, difficulty: str) -> str:
+    """Word rule added to the end of the Gemini prompt, or "" if none applies."""
+    # Grade 1 rules are for item lists. Sight words in Grades 2-3 do not
+    # follow spelling patterns, so no pattern rule is added for them.
+    if grade == 1 and activity_type not in ITEM_LIST_TYPES:
+        return ""
+    if grade != 1 and activity_type == "sight_word_reading":
+        return ""
+
+    return (
+        "WORD RULE (this overrides any conflicting instruction above)\n"
+        f"- {LEVEL_WORD_RULES[grade][difficulty]}"
+    )
+
 
 DIFFICULTY_GUIDANCE = {
     "easy": (
@@ -674,6 +756,8 @@ def build_level_prompt(
             + "\n".join(f"- {item}" for item in validation_feedback)
         )
 
+    word_rule = word_rule_prompt(request.grade, request.activity_type, difficulty)
+
     return f"""You generate ONE difficulty level of an adaptive oral-reading bundle for
 Grade 1-3 learners in a Philippine reading intervention application.
 
@@ -735,6 +819,7 @@ JSON OUTPUT
 Return a valid JSON object only. No Markdown fences and no prose before or after it.
 Use exactly this shape:
 {level_json_shape(request)}
+{word_rule}
 {repair}""".strip()
 
 
@@ -804,6 +889,10 @@ def validate_generated_level(
 
     accepted_low = max(1, int(target_low * 0.65))
     accepted_high = max(target_high, int(target_high * 1.40))
+    is_item_list = request.activity_type in ITEM_LIST_TYPES
+    if is_item_list:
+        # Item lists have strict limits: no extra allowance.
+        accepted_low, accepted_high = target_low, target_high
     counts: list[int] = []
     local_texts: dict[str, str] = {}
 
@@ -820,6 +909,11 @@ def validate_generated_level(
         if normalized in local_texts:
             errors.append(f"{label} duplicates reading text from {local_texts[normalized]}.")
         local_texts[normalized] = label
+
+        if request.grade == 1 and is_item_list:
+            errors.extend(
+                grade1_item_errors(variant.display_text, difficulty, label)
+            )
 
         count = word_count(variant.display_text)
         counts.append(count)
