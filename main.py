@@ -92,22 +92,22 @@ DIFFICULTIES: tuple[Difficulty, ...] = ("easy", "medium", "hard")
 # The speech/recommender layer should use actual learner performance to adapt.
 READING_LENGTH_BANDS: dict[str, dict[int, dict[str, tuple[int, int]]]] = {
     "word_reading": {
-        1: {"easy": (3, 4), "medium": (5, 7), "hard": (8, 10)},
+        1: {"easy": (4, 5), "medium": (6, 7), "hard": (8, 10)},
         2: {"easy": (6, 8), "medium": (9, 12), "hard": (13, 16)},
         3: {"easy": (8, 10), "medium": (11, 14), "hard": (15, 20)},
     },
     "sight_word_reading": {
-        1: {"easy": (3, 4), "medium": (5, 7), "hard": (8, 10)},
+        1: {"easy": (4, 5), "medium": (6, 7), "hard": (8, 10)},
         2: {"easy": (6, 8), "medium": (9, 12), "hard": (13, 16)},
         3: {"easy": (8, 10), "medium": (11, 14), "hard": (15, 20)},
     },
     "phonics_reading": {
-        1: {"easy": (3, 4), "medium": (5, 7), "hard": (8, 10)},
+        1: {"easy": (4, 5), "medium": (6, 7), "hard": (8, 10)},
         2: {"easy": (6, 8), "medium": (9, 12), "hard": (13, 16)},
         3: {"easy": (8, 10), "medium": (11, 14), "hard": (15, 20)},
     },
     "sentence_reading": {
-        1: {"easy": (5, 8), "medium": (9, 14), "hard": (15, 22)},
+        1: {"easy": (10, 12), "medium": (13, 16), "hard": (17, 20)},
         2: {"easy": (8, 14), "medium": (15, 24), "hard": (25, 36)},
         3: {"easy": (12, 20), "medium": (21, 34), "hard": (35, 50)},
     },
@@ -162,6 +162,14 @@ LEVEL_WORD_RULES: dict[int, dict[str, str]] = {
     },
 }
 
+# Grade 1 short sentences. The length limit is checked in code.
+GRADE1_MAX_SENTENCE_WORDS = 5
+GRADE1_SENTENCE_RULE = (
+    f"Write short sentences of 3 to {GRADE1_MAX_SENTENCE_WORDS} words each. "
+    "Use 3-letter CVC words and only these other words: "
+    "a, the, is, on, in, I, my, can, has, and, to, see."
+)
+
 # Consonant, short vowel, consonant. Words ending in h, r, w or y are left out.
 _CVC_RE = re.compile(r"[b-df-hj-np-tv-z][aeiou][bcdfgjklmnpstvxz]")
 
@@ -200,9 +208,23 @@ def grade1_item_errors(text: str, difficulty: str, label: str) -> list[str]:
     return errors
 
 
+def grade1_sentence_errors(text: str, label: str) -> list[str]:
+    """Return an error if any Grade 1 sentence is too long."""
+    sentences = [part.split() for part in re.split(r"[.!?]+", text)]
+    if any(len(words) > GRADE1_MAX_SENTENCE_WORDS for words in sentences):
+        return [
+            f"{label} has a sentence longer than "
+            f"{GRADE1_MAX_SENTENCE_WORDS} words. End each sentence with a period."
+        ]
+    return []
+
+
 def word_rule_prompt(grade: int, activity_type: str, difficulty: str) -> str:
     """Word rule added to the end of the Gemini prompt, or "" if none applies."""
-    # Grade 1 rules are for item lists. Sight words in Grades 2-3 do not
+    if grade == 1 and activity_type == "sentence_reading":
+        return f"SENTENCE RULE (this overrides any conflicting instruction above)\n- {GRADE1_SENTENCE_RULE}"
+
+    # Other Grade 1 rules are for item lists. Sight words in Grades 2-3 do not
     # follow spelling patterns, so no pattern rule is added for them.
     if grade == 1 and activity_type not in ITEM_LIST_TYPES:
         return ""
@@ -890,8 +912,9 @@ def validate_generated_level(
     accepted_low = max(1, int(target_low * 0.65))
     accepted_high = max(target_high, int(target_high * 1.40))
     is_item_list = request.activity_type in ITEM_LIST_TYPES
-    if is_item_list:
-        # Item lists have strict limits: no extra allowance.
+    is_g1_sentences = request.grade == 1 and request.activity_type == "sentence_reading"
+    if is_item_list or is_g1_sentences:
+        # Item lists and Grade 1 sentences have strict limits: no extra allowance.
         accepted_low, accepted_high = target_low, target_high
     counts: list[int] = []
     local_texts: dict[str, str] = {}
@@ -914,6 +937,9 @@ def validate_generated_level(
             errors.extend(
                 grade1_item_errors(variant.display_text, difficulty, label)
             )
+
+        if is_g1_sentences:
+            errors.extend(grade1_sentence_errors(variant.display_text, label))
 
         count = word_count(variant.display_text)
         counts.append(count)
